@@ -6,6 +6,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
+import ru.quipy.common.utils.ExecutorTask
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -33,8 +34,8 @@ class OrderPayer(meterRegistry: MeterRegistry) {
     private lateinit var paymentService: PaymentService
 
     private val paymentExecutor = ThreadPoolExecutor(
-        200,
-        200,
+        32,
+        32,
         0L,
         TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(8_000),
@@ -42,14 +43,14 @@ class OrderPayer(meterRegistry: MeterRegistry) {
         CallerBlockingRejectedExecutionHandler()
     )
 
-    fun canAccept(deadline: Long): Boolean {
-        val accepted = paymentService.canAccept(deadline - ADMISSION_MARGIN_MILLIS, paymentExecutor.queue.size)
-        if (!accepted) rejectedSyncCounter.increment()
-        return accepted
+    init {
+        meterRegistry.gauge("payment.submission.queued", paymentExecutor) { it.queue.size.toDouble() }
+        meterRegistry.gauge("payment.submission.active", paymentExecutor) { it.activeCount.toDouble() }
     }
 
     fun tryAdmit(deadline: Long): Admission {
-        val decision = paymentService.tryAdmit(deadline - ADMISSION_MARGIN_MILLIS, paymentExecutor.queue.size)
+        val queuedAhead = paymentExecutor.queue.size + paymentExecutor.activeCount
+        val decision = paymentService.tryAdmit(deadline - ADMISSION_MARGIN_MILLIS, queuedAhead)
         if (!decision.accepted) rejectedSyncCounter.increment()
         return decision
     }
@@ -57,7 +58,7 @@ class OrderPayer(meterRegistry: MeterRegistry) {
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         incomingCounter.increment()
         val createdAt = System.currentTimeMillis()
-        paymentExecutor.submit {
+        paymentExecutor.execute(ExecutorTask {
             val createdEvent = paymentESService.create {
                 it.create(
                     paymentId,
@@ -68,7 +69,7 @@ class OrderPayer(meterRegistry: MeterRegistry) {
             logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
             paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-        }
+        })
         return createdAt
     }
 }
