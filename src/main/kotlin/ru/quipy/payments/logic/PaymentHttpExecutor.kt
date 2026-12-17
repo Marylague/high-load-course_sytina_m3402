@@ -5,25 +5,28 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.Timer
-import okhttp3.ConnectionPool
-import okhttp3.Dispatcher
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import ru.quipy.common.utils.SlidingWindowRateLimiter
 import java.io.IOException
-import java.io.InterruptedIOException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
+import ru.quipy.common.utils.SlidingWindowRateLimiter
 
 data class PaymentHttpResult(val success: Boolean, val reason: String? = null)
 
 class PaymentHttpExecutor(
     properties: PaymentAccountProperties,
-    private val attemptTimeout: Duration,
+    attemptTimeout: Duration,
+    private val client: HttpClient,
     private val meterRegistry: MeterRegistry,
 ) {
     init {
@@ -33,7 +36,9 @@ class PaymentHttpExecutor(
 
     private val mapper = ObjectMapper().registerKotlinModule()
     private val rateLimiter = SlidingWindowRateLimiter(properties.rateLimitPerSec.toLong(), Duration.ofSeconds(1))
-    private val parallelWindow = Semaphore(properties.parallelRequests, true)
+    private val intervalNanos = 1_000_000_000L / (properties.rateLimitPerSec - properties.rateLimitPerSec / 20)
+    private var nextSendNanos = System.nanoTime()
+    private val parallelWindow = Semaphore(properties.parallelRequests)
     private val attemptBudget = Duration.ofMillis(
         minOf(
             attemptTimeout.toMillis().coerceAtLeast(1),
@@ -43,19 +48,6 @@ class PaymentHttpExecutor(
     private val attemptBudgetMillis = attemptBudget.toMillis()
     private val estimatedAttemptMillis = minOf(properties.averageProcessingTime.toMillis(), attemptBudgetMillis).coerceAtLeast(1)
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(1, TimeUnit.SECONDS)
-        .readTimeout(attemptBudgetMillis, TimeUnit.MILLISECONDS)
-        .writeTimeout(1, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(properties.parallelRequests, 60, TimeUnit.SECONDS))
-        .dispatcher(Dispatcher().apply {
-            maxRequests = properties.parallelRequests
-            maxRequestsPerHost = properties.parallelRequests
-        })
-        .build()
     private val retryIntervalMillis = (1000L / properties.rateLimitPerSec).coerceAtLeast(1)
     private val accountName = properties.accountName
     private val pending = AtomicInteger()
@@ -72,7 +64,7 @@ class PaymentHttpExecutor(
             .description("Duration of one provider HTTP attempt, including failed and timed out attempts")
             .tags("account", accountName, "outcome", outcome)
             .publishPercentileHistogram()
-            .serviceLevelObjectives(*longArrayOf(50, 100, 250, 500, 1000, 2000, 5000).map(Duration::ofMillis).toTypedArray())
+            .serviceLevelObjectives(*longArrayOf(50, 100, 250, 500, 1000, 2000, 5000, 10000, 15000, 20000, 30000).map(Duration::ofMillis).toTypedArray())
             .register(meterRegistry)
     }
 
@@ -80,53 +72,42 @@ class PaymentHttpExecutor(
         val tags = listOf(Tag.of("account", accountName))
         meterRegistry.gauge("payment.pending", tags, pending) { it.get().toDouble() }
         meterRegistry.gauge("payment.waiting", tags, waiting) { it.get().toDouble() }
-        meterRegistry.gauge("payment.parallel.available", tags, parallelWindow) { it.availablePermits().toDouble() }
+        meterRegistry.gauge("payment.parallel.available", tags, parallelWindow) { it.availablePermits.toDouble() }
         meterRegistry.gauge("payment.http.timeout.seconds", tags, attemptBudget) { it.toMillis() / 1000.0 }
     }
 
-    fun execute(request: Request, deadline: Long): PaymentHttpResult {
+    suspend fun execute(request: URI, deadline: Long): PaymentHttpResult {
         pending.incrementAndGet()
         try {
             var attempt = 0
             while (attempt < MAX_ATTEMPTS) {
-                if (deadline - now() < estimatedAttemptMillis) return PaymentHttpResult(false, "Payment deadline exceeded")
+                if (!waitForRateTurn(deadline)) return PaymentHttpResult(false, "Payment deadline exceeded")
 
-                val slotWait = (deadline - now() - estimatedAttemptMillis).coerceAtLeast(0)
-                if (!parallelWindow.tryAcquire(slotWait, TimeUnit.MILLISECONDS)) {
-                    return PaymentHttpResult(false, "Deadline exceeded while waiting for parallel slot")
-                }
-
-                // берём токен только вместе со слотом и сразу шлём вызов
-                var noToken = false
+                var acquired = false
                 val result = try {
+                    val slotWait = (deadline - now() - estimatedAttemptMillis).coerceAtLeast(0)
+                    acquired = parallelWindow.tryAcquire()
+                    if (!acquired) {
+                        withTimeoutOrNull(slotWait) {
+                            parallelWindow.acquire()
+                            acquired = true
+                        }
+                    }
                     val remaining = deadline - now()
-                    when {
-                        remaining < estimatedAttemptMillis ->
-                            AttemptResult(PaymentHttpResult(false, "Payment deadline exceeded"), false, 0)
-                        !rateLimiter.tick() -> {
-                            noToken = true
-                            AttemptResult(PaymentHttpResult(false, "No rate permit"), false, 0)
-                        }
-                        else -> {
-                            outgoing.increment()
-                            if (attempt > 0) retries.increment()
-                            performAttempt(request, minOf(attemptBudgetMillis, remaining))
-                        }
+                    if (!acquired || remaining < estimatedAttemptMillis) {
+                        return PaymentHttpResult(false, "Deadline exceeded while waiting for parallel slot")
                     }
+                    if (!rateLimiter.tick()) continue
+                    outgoing.increment()
+                    if (attempt > 0) retries.increment()
+                    performAttempt(request, minOf(attemptBudgetMillis, remaining))
                 } finally {
-                    parallelWindow.release()
-                }
-
-                if (noToken) {
-                    if (!waitForRateTurn(deadline)) {
-                        return PaymentHttpResult(false, "Deadline exceeded while waiting for rate limiter")
-                    }
-                    continue
+                    if (acquired) parallelWindow.release()
                 }
 
                 if (result.payment.success || !result.retriable || attempt == MAX_ATTEMPTS - 1) return result.payment
                 if (result.retryDelayMillis > deadline - now() - estimatedAttemptMillis) return result.payment
-                if (result.retryDelayMillis > 0) Thread.sleep(result.retryDelayMillis)
+                if (result.retryDelayMillis > 0) delay(result.retryDelayMillis)
                 attempt++
             }
             error("Attempt loop must return a result")
@@ -135,53 +116,62 @@ class PaymentHttpExecutor(
         }
     }
 
-    private fun waitForRateTurn(deadline: Long): Boolean {
-        if (deadline - now() < estimatedAttemptMillis) return false
+    @Synchronized
+    private fun reserveDelayMillis(budgetMillis: Long): Long? {
+        val nowNanos = System.nanoTime()
+        val waitNanos = (nextSendNanos - nowNanos).coerceAtLeast(0)
+        val waitMillis = (waitNanos + 999_999) / 1_000_000
+        if (waitMillis > budgetMillis) return null
+        nextSendNanos = nowNanos + waitNanos + intervalNanos
+        return waitMillis
+    }
+
+    private suspend fun waitForRateTurn(deadline: Long): Boolean {
+        val pause = reserveDelayMillis(deadline - now() - estimatedAttemptMillis) ?: return false
+        if (pause == 0L) return true
         waiting.incrementAndGet()
         try {
-            if (Thread.currentThread().isInterrupted) throw InterruptedException("Payment interrupted")
-            val pause = minOf(10L, (deadline - now() - estimatedAttemptMillis).coerceAtLeast(0))
-            if (pause > 0) Thread.sleep(pause)
+            delay(pause)
             return deadline - now() >= estimatedAttemptMillis
         } finally {
             waiting.decrementAndGet()
         }
     }
 
-    private fun performAttempt(request: Request, timeoutMillis: Long): AttemptResult {
+    private suspend fun performAttempt(request: URI, timeoutMillis: Long): AttemptResult {
         val sample = Timer.start(meterRegistry)
         var outcome = "io_error"
         try {
-            val call = client.newCall(request)
-            call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
-            return call.execute().use { response ->
-                val rawBody = response.body?.string()
-                val body = try {
-                    mapper.readValue(rawBody, ExternalSysResponse::class.java)
-                } catch (_: Exception) {
-                    null
-                }
-                val success = response.isSuccessful && body?.result == true
-                outcome = if (success) "success" else "failure"
-                val transientBody = response.code == 200 && body?.result == false &&
-                    (body.message?.contains("Temporary error", ignoreCase = true) == true ||
-                        body.message?.contains("Rate limit", ignoreCase = true) == true)
-                val retriable = !success && (response.code == 429 || response.code in 500..599 || transientBody)
-                val delay = when {
-                    response.code == 429 -> retryDelay(response.header("Retry-After"))
-                    transientBody -> retryIntervalMillis
-                    else -> 0L
-                }
-                AttemptResult(
-                    PaymentHttpResult(success, body?.message ?: if (success) null else "HTTP ${response.code}"),
-                    retriable, delay
-                )
+            val call = HttpRequest.newBuilder(request)
+                .timeout(Duration.ofMillis(timeoutMillis))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build()
+            val response = client.sendAsync(call, HttpResponse.BodyHandlers.ofString()).await()
+            val rawBody = response.body()
+            val body = try {
+                mapper.readValue(rawBody, ExternalSysResponse::class.java)
+            } catch (_: Exception) {
+                null
             }
+            val success = response.statusCode() in 200..299 && body?.result == true
+            outcome = if (success) "success" else "failure"
+            val transientBody = response.statusCode() == 200 && body?.result == false &&
+                (body.message?.contains("Temporary error", ignoreCase = true) == true ||
+                    body.message?.contains("Rate limit", ignoreCase = true) == true)
+            val retriable = !success && (response.statusCode() == 429 || response.statusCode() in 500..599 || transientBody)
+            val delay = when {
+                response.statusCode() == 429 -> retryDelay(response.headers().firstValue("Retry-After").orElse(null))
+                transientBody -> retryIntervalMillis
+                else -> 0L
+            }
+            return AttemptResult(
+                PaymentHttpResult(success, body?.message ?: if (success) null else "HTTP ${response.statusCode()}"),
+                retriable, delay
+            )
         } catch (e: IOException) {
-            val timeout = e is InterruptedIOException && !Thread.currentThread().isInterrupted
+            val timeout = e is HttpTimeoutException
             outcome = if (timeout) "timeout" else "io_error"
             if (timeout) timeouts.increment()
-            if (Thread.currentThread().isInterrupted) throw InterruptedException("Payment interrupted")
             return AttemptResult(PaymentHttpResult(false, if (timeout) "Request timeout." else e.message), true, 0)
         } finally {
             sample.stop(durations.getValue(outcome))

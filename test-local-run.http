@@ -5,10 +5,9 @@ Content-Type: application/json
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 3,
-  "testCount": 1050,
-  "processingTimeMillis": 26000,
-  "runtis": 90
+  "ratePerSecond": 1000,
+  "testCount": 200000,
+  "processingTimeMillis": 50000
 }
 
 ### Stop running test to save time and resources
